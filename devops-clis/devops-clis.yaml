@@ -1,0 +1,197 @@
+# syntax=docker/sandbox-kit:3
+# GitHub CLI, Azure CLI, JFrog CLI and PowerShell as ONE mixin for the
+# Claude workload (dhi.io/sbx-templates:claude-code-docker), wired to the
+# JFrog instance https://infradock.jfrog.io.
+#
+# Composition:   sbx run ./claude-workload --kit ./devops-clis .
+# Inspect:       sbx kit inspect ./devops-clis
+schemaVersion: "3"
+kind: mixin
+displayName: DevOps CLIs (gh, az, jf, pwsh)
+description: >-
+  GitHub CLI, Azure CLI, JFrog CLI and PowerShell as a self-contained overlay,
+  with egress for GitHub, Microsoft Entra ID / Azure Resource Manager and the
+  infradock JFrog instance, and an optional proxy-managed JFrog token.
+# Union of what ships: gh (MIT), azure-cli (MIT), jfrog-cli (Apache-2.0),
+# PowerShell (MIT).
+licenses: [MIT, Apache-2.0]
+
+# The kit's own release number. Each tool carries its own pin below.
+version: "1.0.0"
+
+args:
+  context_delivery:
+    default: progressive
+    enum: [progressive, inline]
+    description: How the agent reads this Kit's guidance
+
+  # One arg per tool. Each drives the download, the build's version check and
+  # the provide, so a bump is one edit and a provide cannot claim a version the
+  # overlay does not carry.
+  ghVersion:
+    default: "2.107.0"
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: GitHub CLI release to install
+    buildArg: GH_VERSION
+  azVersion:
+    default: "2.94.1"
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: Azure CLI release (the azure-cli PyPI package) to install
+    buildArg: AZ_VERSION
+  jfVersion:
+    default: "2.137.0"
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: JFrog CLI (jf) release to install
+    buildArg: JF_VERSION
+  pwshVersion:
+    default: "7.7.1"
+    pattern: '^[0-9]+\.[0-9]+\.[0-9]+$'
+    description: PowerShell release to install
+    buildArg: PWSH_VERSION
+
+provides:
+  - "gh@${{ kit.args.ghVersion }}"
+  - "az@${{ kit.args.azVersion }}"
+  - "jf@${{ kit.args.jfVersion }}"
+  - "pwsh@${{ kit.args.pwshVersion }}"
+
+# No requires, deliberately. Every tool ships inside the overlay: gh, jf and
+# pwsh are self-contained binaries (pwsh runs in .NET invariant-globalization
+# mode, so it needs no libicu) and az carries its own CPython. The platform
+# floor (bash, curl, git, CA store) is all the hooks assume.
+#
+# One consequence worth knowing: the names gh, az, jf and pwsh each have one
+# provider per composition, so this kit does not compose with the standalone
+# `gh` kit.
+
+capabilities:
+  # Everything is runtime: the overlay is built on the host, and the one
+  # startup hook below only touches local files, so there is no install phase.
+  - type: com.docker.sandbox/network-policy@1
+    name: DevOps CLI egress
+    config:
+      runtime:
+        allow:
+          # --- GitHub CLI: git over HTTPS, REST/GraphQL, uploads, and the
+          # hosts release-asset downloads redirect to (`gh release download`).
+          - github.com
+          - api.github.com
+          - uploads.github.com
+          - objects.githubusercontent.com
+          - release-assets.githubusercontent.com
+          # --- Azure CLI, public cloud, enough for `az login` and day-to-day
+          # use: Entra ID (device code, token and refresh), Azure Resource
+          # Manager, and Microsoft Graph (`az ad ...`). Sovereign clouds and
+          # data-plane hosts (*.vault.azure.net, *.azurecr.io, *.blob.core...)
+          # are deliberately not granted; see README.md for adding them.
+          - login.microsoftonline.com
+          - management.azure.com
+          - graph.microsoft.com
+          # --- JFrog CLI: the one instance this kit targets. The binary's own
+          # download host (releases.jfrog.io) is a build-time concern and is
+          # not granted to the running agent.
+          - infradock.jfrog.io
+
+  # GitHub token for gh, the same shape as the standalone gh kit. Optional:
+  # gh still works unauthenticated against public repositories.
+  - type: com.docker.sandbox/credential@1
+    name: GitHub
+    description: GitHub API access for gh
+    optional: true
+    config:
+      service: github
+      phase: [runtime]
+      apiKey:
+        name: GH_TOKEN
+        proxyManaged: true
+        inject:
+          - {domain: api.github.com, header: Authorization, format: "Bearer %s"}
+          - {domain: uploads.github.com, header: Authorization, format: "Bearer %s"}
+          - {domain: github.com, header: Authorization, format: "Bearer %s"}
+
+  # JFrog access token for infradock.jfrog.io, bound on the host with
+  #   sbx secret set jfrog --sandbox <sandbox-name> -t "<access token>"
+  # The sandbox sees a sentinel in JFROG_ACCESS_TOKEN; the boundary swaps in the
+  # real token on requests to the instance. Optional: without it jf talks to
+  # the instance anonymously, or the user runs `jf login` / `jf config add`.
+  - type: com.docker.sandbox/credential@1
+    name: JFrog
+    description: JFrog access token for infradock.jfrog.io
+    optional: true
+    config:
+      service: jfrog
+      phase: [runtime]
+      apiKey:
+        name: JFROG_ACCESS_TOKEN
+        proxyManaged: true
+        inject:
+          - {domain: infradock.jfrog.io, header: Authorization, format: "Bearer %s"}
+
+  # Register the instance with jf on every boot, but only when a token is
+  # bound. Idempotent (--overwrite) and deliberately non-fatal: a JFrog
+  # outage or an unusual token must not stop the sandbox from starting.
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      startup:
+        - description: Register infradock.jfrog.io with jf when a token is bound
+          env: [JFROG_ACCESS_TOKEN]
+          command:
+            - sh
+            - -c
+            - |
+              [ -n "$JFROG_ACCESS_TOKEN" ] || exit 0
+              jf config add infradock \
+                --url https://infradock.jfrog.io \
+                --access-token "$JFROG_ACCESS_TOKEN" \
+                --interactive=false --overwrite >/dev/null 2>&1 \
+                && jf config use infradock >/dev/null 2>&1 \
+                || echo "devops-clis: could not register infradock.jfrog.io with jf (run: jf config add)" >&2
+              exit 0
+
+  - type: com.docker.sandbox/agent-context@2
+    name: DevOps CLIs
+    config:
+      delivery: ${{ kit.args.context_delivery }}
+      content: |
+        # DevOps CLIs: gh, az, jf, pwsh
+
+        Four CLIs are on PATH in /usr/local/bin: `gh`, `az`, `jf` and `pwsh`.
+        Outbound traffic is deny-by-default; only the hosts listed below are
+        reachable. A 403 whose body says "Approval required" or "Blocked by
+        network policy" is the sandbox firewall, not the service: tell the user
+        which host to allow instead of retrying.
+
+        ## GitHub CLI (`gh`)
+        - Authentication is proxy-managed: `GH_TOKEN` is a sentinel and the real
+          token is injected on github.com, api.github.com and uploads.github.com.
+          Do not run `gh auth login` and never print the token.
+
+        ## Azure CLI (`az`)
+        - Reachable: login.microsoftonline.com, management.azure.com,
+          graph.microsoft.com. Anything else (Key Vault, ACR, storage, AKS data
+          plane, sovereign clouds) needs the user to allow that host first.
+        - There is no browser in the sandbox. Sign in with the device-code flow:
+          `az login --use-device-code`, then tell the user to open the URL it
+          prints (https://login.microsoft.com/device) in a browser on their own
+          machine and enter the code shown. Plain `az login` cannot work here:
+          its browser redirect would land on the sandbox's localhost.
+        - Check state with `az account show`. Credentials live in ~/.azure and
+          are lost when the sandbox is re-created.
+        - If the tenant blocks the device-code flow (Conditional Access), ask
+          the user for a service principal or federated credential rather than
+          trying other flows. Do not ask for a secret to be pasted into chat.
+
+        ## JFrog CLI (`jf`)
+        - Instance: https://infradock.jfrog.io (the only JFrog host reachable).
+        - If the user bound a token (`sbx secret set jfrog`), `JFROG_ACCESS_TOKEN`
+          is a sentinel, the instance is already registered as server id
+          `infradock`, and the real token is injected on the wire. Check with
+          `jf config show` and `jf rt ping`. Never print the token.
+        - With no token bound, `jf rt ping` works anonymously; for anything else
+          ask the user to bind a token or run `jf config add`.
+
+        ## PowerShell (`pwsh`)
+        - `pwsh -NoProfile -Command ...`. It runs in invariant-globalization
+          mode, so culture-specific formatting is not available.
+        - The PowerShell Gallery (www.powershellgallery.com) is not reachable by
+          default, so `Install-Module` fails until the user allows it.

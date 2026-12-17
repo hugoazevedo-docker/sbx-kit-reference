@@ -1,0 +1,90 @@
+# syntax=docker/sandbox-kit:3
+# .NET 10 SDK as a mixin, to sit beside devops-clis on the Claude workload
+# (dhi.io/sbx-templates:claude-code-docker).
+#
+# Composition:   sbx run ./claude-workload --kit ./devops-clis --kit ./dotnet-sdk .
+# Inspect:       sbx kit inspect ./dotnet-sdk
+schemaVersion: "3"
+kind: mixin
+displayName: .NET 10 SDK
+description: >-
+  The .NET 10 SDK (with the .NET and ASP.NET Core runtimes it bundles) as a
+  self-contained overlay, with egress for NuGet.
+sourceUrl: https://dotnet.microsoft.com/
+licenses: [MIT]
+
+# One value drives the download, the build's version check, the provide and the
+# published tag.
+version: "${{ kit.args.dotnetSdkVersion }}"
+
+args:
+  context_delivery:
+    default: progressive
+    enum: [progressive, inline]
+    description: How the agent reads this Kit's guidance
+  dotnetSdkVersion:
+    default: "10.0.405"
+    pattern: '^10\.0\.[0-9]+$'
+    description: >-
+      .NET 10 SDK version to install (the SDK's own number, such as 10.0.405,
+      not the runtime's 10.0.16). It must be listed in Microsoft's
+      https://builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json
+    buildArg: DOTNET_SDK_VERSION
+
+provides: ["dotnet@${{ kit.args.dotnetSdkVersion }}"]
+
+# No requires, deliberately. The SDK carries its own runtime and the overlay
+# needs only what the platform floor's bases ship (libc, libstdc++, zlib,
+# OpenSSL). It does not need ICU, because the ENV below runs .NET in
+# invariant-globalization mode.
+
+capabilities:
+  # NuGet is the only package source a fresh SDK knows (api.nuget.org serves
+  # both the service index and the package downloads). Hosts for other feeds, for
+  # `dotnet workload install` (builds.dotnet.microsoft.com) and for a company
+  # feed are deliberately not granted; see README.md for allowing them.
+  - type: com.docker.sandbox/network-policy@1
+    name: NuGet egress
+    config:
+      runtime:
+        allow:
+          - api.nuget.org
+
+  # Optional: the tools work without this guidance, so a runtime that does not
+  # offer agent-context@2 skips it (and records that) instead of refusing the
+  # kit. Required would turn missing guidance into a failed composition.
+  - type: com.docker.sandbox/agent-context@2
+    name: .NET SDK
+    optional: true
+    config:
+      delivery: ${{ kit.args.context_delivery }}
+      content: |
+        # .NET 10 SDK
+
+        .NET SDK ${{ kit.args.dotnetSdkVersion }} is installed in /usr/share/dotnet with `dotnet` on
+        PATH in /usr/local/bin. It bundles the .NET and ASP.NET Core runtimes, so
+        `dotnet run`, `dotnet test` and framework-dependent apps work without
+        installing anything else.
+
+        - Typical flow: `dotnet new console -o app`, `dotnet build`, `dotnet run`,
+          `dotnet test`, `dotnet publish -c Release`.
+        - Telemetry and the welcome banner are off (`DOTNET_CLI_TELEMETRY_OPTOUT`,
+          `DOTNET_NOLOGO`).
+        - .NET runs in invariant-globalization mode
+          (`DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1`) because the sandbox image has
+          no ICU libraries. Culture-specific formatting, comparison and casing
+          behave as the invariant culture. Do not unset the variable: `dotnet`
+          would refuse to start.
+        - The image has no time-zone database (no tzdata), so looking up an IANA zone
+          such as `TimeZoneInfo.FindSystemTimeZoneById("America/New_York")` throws
+          `TimeZoneNotFoundException`. UTC and offsets (`DateTimeOffset`) work.
+        - The NuGet package cache is ~/.nuget/packages, in your home directory, so
+          it is empty after the sandbox is re-created and survives stop/start.
+        - Outbound traffic is deny-by-default. Only NuGet (api.nuget.org) is open. A
+          project that uses another feed, or `dotnet workload install`, fails with a
+          403 whose body says "Approval required" or "Blocked by network policy":
+          that is the sandbox firewall, not the feed. Tell the user which host to
+          allow instead of retrying or editing the project to avoid it.
+        - The SDK tree is root-owned, so `dotnet workload install` cannot write into
+          it. `dotnet tool install` works with `--tool-path` or `-g` (global tools
+          land in ~/.dotnet/tools).

@@ -1,0 +1,131 @@
+# syntax=docker/sandbox-kit:3
+# Eclipse Temurin JDK 25 as a mixin, to sit beside devops-clis (and the maven /
+# gradle kits, which require it) on the Claude workload
+# (dhi.io/sbx-templates:claude-code-docker).
+#
+# Composition:   sbx run ./claude-workload --kit ./devops-clis --kit ./java-jdk .
+# Inspect:       sbx kit inspect ./java-jdk
+schemaVersion: "3"
+kind: mixin
+displayName: Java JDK 25 (Eclipse Temurin)
+description: >-
+  Eclipse Temurin JDK 25 (LTS) as a self-contained overlay: java, javac, jar,
+  jshell, jlink and the rest of the JDK on PATH, JAVA_HOME set, and the
+  sandbox's extra CA certificates trusted by the JVM.
+sourceUrl: https://adoptium.net/
+licenses: ["GPL-2.0-only WITH Classpath-exception-2.0"]
+
+# One value drives the download, the build's version check, the provides and
+# the published tag. (The build number below is only part of the file name.)
+version: "${{ kit.args.jdkVersion }}"
+
+args:
+  context_delivery:
+    default: progressive
+    enum: [progressive, inline]
+    description: How the agent reads this Kit's guidance
+  jdkVersion:
+    default: "25.0.5.1"
+    pattern: '^25(\.[0-9]+){0,3}$'
+    description: >-
+      Temurin 25 release to install, without the build number
+      (25.0.5.1 for the tag jdk-25.0.5.1+2)
+    buildArg: JDK_VERSION
+  jdkBuild:
+    default: "2"
+    pattern: '^[0-9]+$'
+    description: >-
+      Build number of that release, the part after the + in the tag
+      (2 for jdk-25.0.5.1+2). Change it together with jdkVersion.
+    buildArg: JDK_BUILD
+
+# `jdk` is the name a build tool should require: a JRE can run Maven but
+# cannot compile. `java` says the same thing for anything that only runs one.
+provides:
+  - "java@${{ kit.args.jdkVersion }}"
+  - "jdk@${{ kit.args.jdkVersion }}"
+
+# No requires, deliberately. The JDK ships whole inside the overlay and links
+# only against libc, libstdc++ and zlib, all of which the platform floor's
+# bases carry. The names java and jdk each have one provider per composition.
+
+capabilities:
+  # No network-policy entry: the JDK itself talks to nothing. The hosts a Java
+  # build needs (Maven Central, the Gradle plugin portal) belong to the maven
+  # and gradle kits that fetch from them.
+
+  # The sandbox proxy re-signs TLS for the hosts where it injects credentials
+  # (github.com, and any host a credential kit such as devops-clis binds, like
+  # infradock.jfrog.io) and adds its CA to the system store at runtime. Java
+  # does not read the system store: it trusts lib/security/cacerts inside the
+  # JDK, which has never heard of that CA, so those hosts fail with "PKIX path
+  # building failed" (measured: github.com fails without this hook, succeeds
+  # with it). Hosts the proxy only tunnels, such as Maven Central, work either
+  # way. That matters for Gradle, whose wrapper download redirects to github.com,
+  # and for Maven/Gradle against Artifactory. The base's own
+  # /etc/ssl/certs/java/cacerts cannot be linked in instead: it is empty on the
+  # Claude base. So import the sandbox's extra CAs into the JDK's own store, at
+  # every boot, because the CA arrives per sandbox.
+  #
+  # Only /usr/local/share/ca-certificates/*.crt is imported (the drop-in
+  # directory for CAs the distribution does not ship), which keeps the JDK's
+  # own public roots untouched and the loop a no-op on a base without it.
+  # Delete-then-import makes it idempotent and lets a rotated CA of the same
+  # name replace the old one. A failure is reported but never stops the boot.
+  - type: com.docker.sandbox/lifecycle@1
+    name: Trust sandbox CAs in the JDK
+    config:
+      startup:
+        - description: Import the sandbox's extra CA certificates into the JDK keystore
+          user: "0"
+          command:
+            - sh
+            - -c
+            - |
+              kt=/opt/java/openjdk/bin/keytool
+              d=/usr/local/share/ca-certificates
+              [ -x "$kt" ] && [ -d "$d" ] || exit 0
+              for f in "$d"/*.crt; do
+                [ -f "$f" ] || continue
+                a="sandbox-ca-$(basename "$f" .crt)"
+                "$kt" -cacerts -storepass changeit -delete -alias "$a" >/dev/null 2>&1 || true
+                "$kt" -cacerts -storepass changeit -importcert -noprompt -trustcacerts \
+                  -alias "$a" -file "$f" >/dev/null 2>&1 \
+                  || echo "java-jdk: could not import $f into the JDK keystore" >&2
+              done
+              exit 0
+
+  # Optional: the tools work without this guidance, so a runtime that does not
+  # offer agent-context@2 skips it (and records that) instead of refusing the
+  # kit. Required would turn missing guidance into a failed composition.
+  - type: com.docker.sandbox/agent-context@2
+    name: Java JDK
+    optional: true
+    config:
+      delivery: ${{ kit.args.context_delivery }}
+      content: |
+        # Java JDK 25 (Eclipse Temurin)
+
+        Eclipse Temurin JDK ${{ kit.args.jdkVersion }} is installed in
+        /opt/java/openjdk and exported as `JAVA_HOME`. `java`, `javac`, `jar`,
+        `jshell`, `jlink`, `jcmd`, `keytool` and the rest of the JDK's bin/ are
+        on PATH in /usr/local/bin.
+
+        - Run a single source file directly: `java Hello.java`.
+        - The JDK tree is root-owned. Do not try to install into it; put other
+          JDKs or toolchains under your home directory if a project needs one.
+        - Other JDKs that may exist on the image (for example Debian's under
+          /usr/lib/jvm) are not on PATH. `JAVA_HOME` is this one.
+        - If stderr shows `Picked up JAVA_TOOL_OPTIONS: ...`, that is the
+          sandbox's proxy configuration for the JVM. Leave it set.
+        - Outbound traffic is deny-by-default. This kit opens no hosts. The
+          Maven and Gradle kits open the ones their builds need; for anything
+          else a 403 whose body says "Approval required" or "Blocked by network
+          policy" is the sandbox firewall: tell the user which host to allow
+          instead of retrying.
+        - The sandbox proxy re-signs TLS for some hosts (github.com, for one).
+          Java only trusts its own keystore, so a startup hook imports the
+          sandbox's extra CAs (/usr/local/share/ca-certificates/*.crt) into the
+          JDK's keystore on every boot. If you still see
+          `PKIX path building failed`, that CA is missing from the keystore;
+          ask the user rather than disabling certificate checks.

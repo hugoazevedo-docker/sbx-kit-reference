@@ -1,0 +1,37 @@
+# Claude sandbox with the devops-clis (gh, az, jf, pwsh) and java-jdk (Temurin 25) kits.
+#
+# Launch from this directory:
+#   sbx env run            # create if needed, then attach
+#   sbx env plan           # preview what would be created (changes nothing)
+#   sbx env rm             # remove the sandbox and its scoped secrets
+#
+# Optional prerequisites, on the host (both credentials are optional; without
+# them gh works on public repos only and jf talks to the instance anonymously):
+#   sbx secret set github --sandbox claude-humana -t "$(gh auth token)"
+#   sbx secret set jfrog  --sandbox claude-humana -t "<infradock access token>"
+# Run these after the first `sbx env run`, or set them globally by dropping --sandbox.
+# Azure: sign in inside the sandbox with `az login --use-device-code`.
+schemaVersion: "1"
+name: claude-humana
+
+# Both kits are mixins, so the agent is the built-in Claude workload.
+agent: claude
+
+kits:
+  # gh, az, jf, pwsh wired to https://infradock.jfrog.io. Pinned tool versions are
+  # the kit's defaults; override with `args:` (ghVersion, azVersion, jfVersion, pwshVersion).
+  - ./devops-clis
+  # Eclipse Temurin JDK 25 (also provides java/jdk for the maven and gradle kits).
+  - ./java-jdk
+
+# Mount this project read/write.
+workspace: .
+
+# Approve the kits' optional credentials so they are used when a secret is stored.
+bindings:
+  github:
+    apiKey:
+      domains: [api.github.com, uploads.github.com, github.com]
+  jfrog:
+    apiKey:
+      domains: [infradock.jfrog.io]

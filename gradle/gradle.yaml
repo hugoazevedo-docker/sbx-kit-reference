@@ -1,0 +1,96 @@
+# syntax=docker/sandbox-kit:3
+# Gradle as a mixin, to sit beside devops-clis and the java-jdk kit on the
+# Claude workload (dhi.io/sbx-templates:claude-code-docker).
+#
+# Composition:   sbx run ./claude-workload --kit ./devops-clis --kit ./java-jdk --kit ./gradle .
+# Inspect:       sbx kit inspect ./gradle
+schemaVersion: "3"
+kind: mixin
+displayName: Gradle
+description: >-
+  Gradle as a self-contained overlay, with egress for Maven Central, the Gradle
+  plugin portal and wrapper distributions. Needs a JDK in the same composition
+  (the java-jdk kit provides one).
+sourceUrl: https://gradle.org/
+licenses: [Apache-2.0]
+
+# One value drives the download, the build's version check, the provide and the
+# published tag.
+version: "${{ kit.args.gradleVersion }}"
+
+args:
+  context_delivery:
+    default: progressive
+    enum: [progressive, inline]
+    description: How the agent reads this Kit's guidance
+  gradleVersion:
+    default: "9.9.4"
+    pattern: '^[0-9]+\.[0-9]+(\.[0-9]+)?$'
+    description: Gradle release to install (9.x or later; needs Java 17+ to run)
+    buildArg: GRADLE_VERSION
+
+provides: ["gradle@${{ kit.args.gradleVersion }}"]
+
+# Gradle is a JVM program and Java builds need javac, so it requires a JDK, not
+# a JRE. Gradle 9 needs Java 17 or later to run; the java-jdk kit provides
+# jdk@25. A real precondition on every base: the Claude workload puts no `java`
+# on PATH, so nothing else would satisfy it. Leaving it out would only move the
+# failure from composition time to the first `gradle` call.
+requires: ["jdk >= 17"]
+
+capabilities:
+  # What a Gradle build touches, found by following the real redirects rather
+  # than guessed:
+  #  - repo.maven.apache.org: Maven Central, what mavenCentral() resolves to.
+  #  - plugins.gradle.org and plugins-artifacts.gradle.org: the plugin portal
+  #    answers `303` for artifacts and sends them to plugins-artifacts.
+  #  - services.gradle.org, github.com and release-assets.githubusercontent.com:
+  #    the wrapper's distribution download. services.gradle.org answers `307`
+  #    to a github.com release asset, which answers `302` to the CDN. github.com
+  #    is therefore allowed as a whole host; devops-clis allows it for gh too.
+  # Not granted: api.foojay.io (JDK toolchain auto-provisioning), scans.gradle.com
+  # (build scans) and company repositories. See README.md for allowing them.
+  - type: com.docker.sandbox/network-policy@1
+    name: Gradle egress
+    config:
+      runtime:
+        allow:
+          - repo.maven.apache.org
+          - plugins.gradle.org
+          - plugins-artifacts.gradle.org
+          - services.gradle.org
+          - github.com
+          - release-assets.githubusercontent.com
+
+  # Optional: the tools work without this guidance, so a runtime that does not
+  # offer agent-context@2 skips it (and records that) instead of refusing the
+  # kit. Required would turn missing guidance into a failed composition.
+  - type: com.docker.sandbox/agent-context@2
+    name: Gradle
+    optional: true
+    config:
+      delivery: ${{ kit.args.context_delivery }}
+      content: |
+        # Gradle
+
+        Gradle ${{ kit.args.gradleVersion }} is installed in /opt/gradle (`GRADLE_HOME`) with `gradle`
+        on PATH in /usr/local/bin. It runs on the JDK from `JAVA_HOME`.
+
+        - Use the project's `./gradlew` if it has one. The wrapper downloads its own
+          Gradle from services.gradle.org (which redirects to github.com), and that
+          path is open. Otherwise use `gradle` directly.
+        - For readable, non-interactive output: `gradle --console=plain <tasks>`.
+        - Gradle's state is in ~/.gradle (dependency cache, wrapper distributions,
+          daemon). It lives in your home directory, so it is empty after the sandbox
+          is re-created and survives stop/start.
+        - Builds use the JDK in `JAVA_HOME`. Gradle's toolchain auto-provisioning
+          (api.foojay.io) is not reachable, so a build that asks for a toolchain
+          other than the installed one fails to find it; either match the installed
+          JDK or tell the user.
+        - Outbound traffic is deny-by-default. Open: Maven Central, the Gradle plugin
+          portal, and wrapper distributions. A repository outside that list fails
+          with a 403 whose body says "Approval required" or "Blocked by network
+          policy": that is the sandbox firewall, not the repository. Tell the user
+          which host to allow instead of retrying or rewriting the build to avoid it.
+        - The Gradle tree is root-owned. Configure Gradle with ~/.gradle/gradle.properties
+          and the project's own files, not by editing /opt/gradle.

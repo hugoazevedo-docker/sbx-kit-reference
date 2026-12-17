@@ -1,0 +1,84 @@
+# syntax=docker/sandbox-kit:3
+# Apache Maven as a mixin, to sit beside devops-clis and the java-jdk kit on the
+# Claude workload (dhi.io/sbx-templates:claude-code-docker).
+#
+# Composition:   sbx run ./claude-workload --kit ./devops-clis --kit ./java-jdk --kit ./maven .
+# Inspect:       sbx kit inspect ./maven
+schemaVersion: "3"
+kind: mixin
+displayName: Apache Maven
+description: >-
+  Apache Maven as a self-contained overlay, with egress for Maven Central.
+  Needs a JDK in the same composition (the java-jdk kit provides one).
+sourceUrl: https://maven.apache.org/
+licenses: [Apache-2.0]
+
+# One value drives the download, the build's version check, the provide and the
+# published tag.
+version: "${{ kit.args.mavenVersion }}"
+
+args:
+  context_delivery:
+    default: progressive
+    enum: [progressive, inline]
+    description: How the agent reads this Kit's guidance
+  mavenVersion:
+    default: "3.9.16"
+    pattern: '^3\.[0-9]+\.[0-9]+$'
+    description: >-
+      Apache Maven 3.x release to install. Maven 4 needs Java 17 or later,
+      which this kit's `jdk >= 8` requirement does not express, so it is
+      deliberately not accepted.
+    buildArg: MAVEN_VERSION
+
+provides: ["maven@${{ kit.args.mavenVersion }}"]
+
+# Maven is a Java program, and compiling needs javac, so what it requires is a
+# JDK rather than a JRE. Maven 3.9 runs on Java 8 and later; the java-jdk kit
+# provides jdk@25. This is a real precondition on every base: the Claude
+# workload ships Debian's JDK files but puts no `java` on PATH, so nothing else
+# would satisfy it. Leaving it out would not make Maven work without a JDK, it
+# would only move the failure from composition time to the first `mvn` call.
+requires: ["jdk >= 8"]
+
+capabilities:
+  # Maven Central is the only repository Maven knows out of the box
+  # (https://repo.maven.apache.org/maven2, a CDN in front of Central).
+  # Repositories a project adds (a company Artifactory, GitHub Packages, ...)
+  # need their own hosts allowed; see README.md.
+  - type: com.docker.sandbox/network-policy@1
+    name: Maven Central egress
+    config:
+      runtime:
+        allow:
+          - repo.maven.apache.org
+
+  # Optional: the tools work without this guidance, so a runtime that does not
+  # offer agent-context@2 skips it (and records that) instead of refusing the
+  # kit. Required would turn missing guidance into a failed composition.
+  - type: com.docker.sandbox/agent-context@2
+    name: Apache Maven
+    optional: true
+    config:
+      delivery: ${{ kit.args.context_delivery }}
+      content: |
+        # Apache Maven
+
+        Maven ${{ kit.args.mavenVersion }} is installed in /opt/maven (`MAVEN_HOME`) with
+        `mvn` and `mvnDebug` on PATH in /usr/local/bin. It runs on the JDK from
+        `JAVA_HOME`.
+
+        - Run it non-interactively and quietly: `mvn -B -ntp <goals>` (`-B` is batch
+          mode, `-ntp` hides the per-file download progress that floods logs).
+        - Use the project's `./mvnw` if it has one; the wrapper downloads its Maven
+          from Maven Central, which is reachable.
+        - The local repository is ~/.m2/repository. It lives in your home directory,
+          so it is empty after the sandbox is re-created and survives stop/start.
+        - Outbound traffic is deny-by-default. Only Maven Central
+          (repo.maven.apache.org) is open. A project that declares another
+          repository fails to resolve from it with a 403 whose body says "Approval
+          required" or "Blocked by network policy": that is the sandbox firewall,
+          not the repository. Tell the user which host to allow instead of
+          retrying or rewriting the POM to work around it.
+        - The Maven tree is root-owned. Configure Maven through ~/.m2/settings.xml
+          and the project's .mvn/ directory, not by editing /opt/maven/conf.
